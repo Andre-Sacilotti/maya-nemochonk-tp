@@ -12,6 +12,9 @@ int physical_core_count();
 // Respects process CPU affinity, MAYA_NC_NUMA=0 (forces single node), and MAYA_NC_CPU_LANE_SPREAD=0.
 std::vector<std::vector<int>> numa_physical_cpus();
 
+// Pins the calling thread to one logical CPU (no-op when cpu_id < 0 or unsupported).
+void pin_current_thread(int cpu_id);
+
 // Reorders `allowed` CPU IDs according to a comma-separated list (MAYA_NC_CPU_LANE_CPUS):
 // keeps only allowed IDs, ignores duplicates/disallowed entries, and appends unlisted allowed CPUs in order.
 std::vector<int> apply_cpu_lane_order(const std::vector<int> & allowed, const char * env_list);

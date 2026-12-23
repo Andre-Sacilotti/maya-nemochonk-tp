@@ -64,6 +64,23 @@ void pin_thread_to_cpu(std::thread & th, int cpu_id) {
 }
 }  // namespace
 
+void pin_current_thread(int cpu_id) {
+    if (cpu_id < 0) { return; }
+#if defined(__linux__)
+    if (cpu_id >= CPU_SETSIZE) { return; }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu_id, &set);
+    (void) sched_setaffinity(0, sizeof(set), &set);
+#elif defined(_WIN32)
+    if (cpu_id < 64) {
+        (void) SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1ULL) << cpu_id);
+    }
+#else
+    (void) cpu_id;
+#endif
+}
+
 std::vector<int> apply_cpu_lane_order(const std::vector<int> & allowed, const char * env_list) {
     if (!env_list || !*env_list || allowed.empty()) { return allowed; }
     std::set<int> allow_set(allowed.begin(), allowed.end());
@@ -298,11 +315,10 @@ struct thread_pool::impl {
         const int64_t nn = n;
         const auto * f   = fn;
         for (;;) {
-            uint64_t t = ticket.load(std::memory_order_acquire);
+            const uint64_t t = ticket.fetch_add(1u, std::memory_order_acq_rel);
             if ((t >> 32) != g) { break; }
             const int64_t c = (int64_t) (t & 0xffffffffu);
             if (c >= nc) { break; }
-            if (!ticket.compare_exchange_weak(t, t + 1u, std::memory_order_acq_rel)) { continue; }
             const int64_t b = c * ch;
             const int64_t e = std::min(nn, b + ch);
             try {

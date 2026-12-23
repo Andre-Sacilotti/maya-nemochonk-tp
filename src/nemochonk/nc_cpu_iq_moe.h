@@ -18,6 +18,7 @@ struct CpuIqMoeScratch {
     std::vector<uint8_t> xq;         // quantized latent activations [T, x_act_bytes]
     std::vector<uint8_t> hq;         // quantized hidden activations [n_pairs, h_act_bytes]
     std::vector<float>   slot_out;   // [n_pairs, L]
+    std::vector<float>   up_tmp;     // [n_pairs, Fx] row-split up scratch (small-T path)
     std::vector<int32_t> exp_ord;    // LPT-sorted expert order [n_uniq]
     std::vector<int32_t> tok_cnt;    // [T]
     std::vector<int32_t> tok_off;    // [T + 1]

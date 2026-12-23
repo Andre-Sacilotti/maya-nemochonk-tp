@@ -74,6 +74,7 @@ struct backend_info {
     bool        mtp                = false;  // draft() works
     int32_t     verify_window      = 0;      // max inputs of one on-device verify-window append (0: none)
     bool        fast_greedy_argmax = false;  // append() can return exact greedy argmax IDs without copying full logits
+    bool        fast_greedy_argmax_bias = false;  // ... also with a sparse logit_bias and no penalties
     int64_t     preferred_prefill_chunk = 0; // optional larger prefill chunk requested by backend (0: use default)
 };
 
@@ -156,10 +157,16 @@ struct steer_table {
     std::vector<float> scale;           // one per layer: 0 = the layer is not steered
 };
 
+static constexpr int32_t kGreedyArgmaxBiasMax = 64;  // sparse logit_bias entries a fast argmax backend takes
+
 struct append_options {
     logits_mode            logits     = logits_mode::last;
     std::vector<float> *   logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
     std::vector<int32_t> * argmax_out = nullptr;  // optional greedy argmax per requested row (-1 = non-finite)
+    // With argmax_out and fast_greedy_argmax_bias: a greedy request whose row is logits[id] += bias for these
+    // sparse pairs (no penalties), in this order; at most kGreedyArgmaxBiasMax entries.
+    const std::pair<int32_t, float> * greedy_bias = nullptr;
+    int32_t                           greedy_bias_n = 0;
     // The verify step's top lists: with top_k in 1 .. 32 and top_out, a backend may give each requested row's top_k
     // best logits (logit descending, id ascending; top_k entries a row) in top_out and leave logits_out empty. It
     // does so only when every logit of those rows is finite. Otherwise logits_out gets the rows and top_out is

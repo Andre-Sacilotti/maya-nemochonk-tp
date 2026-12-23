@@ -483,6 +483,22 @@ void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
         }
     }
     if (best < 0) {
+        static const int per_max = [] {
+            const char * e = std::getenv("MAYA_NC_PERIODIC_DRAFT");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        if (per_max >= 2 && q.n_max > 0) {
+            const int64_t L = (int64_t) toks_.size();
+            for (int per = 2; per <= per_max && per <= 8; ++per) {
+                if (L >= 2 * (int64_t) per &&
+                    toks_[(size_t) (L - per)] == toks_[(size_t) (L - 2 * per)]) {
+                    out.tokens.push_back(toks_[(size_t) (L - per)]);
+                    out.step_p.assign(1, 1.0f);
+                    out.cum.assign(1, 1.0f);
+                    return;
+                }
+            }
+        }
         return;
     }
     match_ = best_len;
@@ -1785,10 +1801,20 @@ void spec_decoder::round() {
     ao.cvec          = s_.cvec;
     ao.ablate        = s_.ablate;
     ao.verify_window = p.verify_window;
-    const bool use_argmax = s_.be->info().fast_greedy_argmax && s_.smp->plain_greedy() && !s_.want_lp && !s_.shape;
+    const size_t n_bias = s_.smp->params().logit_bias.size();
+    const bool use_argmax_bias = s_.be->info().fast_greedy_argmax_bias &&
+                                 s_.smp->greedy_bias_only() && !s_.want_lp && !s_.shape &&
+                                 n_bias >= 1 && n_bias <= (size_t) kGreedyArgmaxBiasMax;
+    const bool use_argmax_plain = s_.be->info().fast_greedy_argmax && s_.smp->plain_greedy() &&
+                                  !s_.want_lp && !s_.shape;
+    const bool use_argmax = use_argmax_plain || use_argmax_bias;
     if (use_argmax) {
         ao.logits_out = nullptr;
         ao.argmax_out = &argmax_rows_;
+        if (use_argmax_bias) {
+            ao.greedy_bias   = s_.smp->params().logit_bias.data();
+            ao.greedy_bias_n = (int32_t) n_bias;
+        }
         argmax_rows_.clear();
         const clk::time_point t = clk::now();
         s_.be->append(s_.seq, in, ao);

@@ -1199,13 +1199,101 @@ NC_IQ_TARGET(ATTR_STR) NC_IQ_FI __m256i prep2s(const K2s & K, const uint8_t * bl
     lh = _mm_or_si128(_mm_add_epi8(lh, lh), K.one8);                                                     \
     return _mm256_cvtepu8_epi16(lh);                                                                     \
 }                                                                                                        \
-template <int NT, bool CheckNz>                                                                          \
+NC_IQ_TARGET(ATTR_STR) NC_IQ_FI __m256i prep2s_perm(const K2s & K, const uint8_t * blk, uint16_t * ix) { \
+    const __m256i z  = _mm256_setzero_si256();                                                           \
+    const __m256i QS = ld256(blk + 2);                                                                   \
+    const __m256i QH = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(blk + 66))), K.qhx); \
+    const __m256i H  = _mm256_and_si256(QH, K.qhm);                                                      \
+    const __m256i i0 = _mm256_or_si256(_mm256_unpacklo_epi8(QS, z), _mm256_mullo_epi16(_mm256_unpacklo_epi8(H, z), K.mulk)); \
+    const __m256i i1 = _mm256_or_si256(_mm256_unpackhi_epi8(QS, z), _mm256_mullo_epi16(_mm256_unpackhi_epi8(H, z), K.mulk)); \
+    _mm256_store_si256(reinterpret_cast<__m256i *>(ix),      _mm256_permute2x128_si256(i0, i1, 0x20));   \
+    _mm256_store_si256(reinterpret_cast<__m256i *>(ix + 16), _mm256_permute2x128_si256(i0, i1, 0x31));   \
+    const __m128i s8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(blk + 74));                     \
+    const __m128i lo = _mm_and_si128(s8, K.k0f), hi = _mm_and_si128(_mm_srli_epi16(s8, 4), K.k0f);       \
+    __m128i lh = _mm_unpacklo_epi64(lo, hi);                                                             \
+    lh = _mm_or_si128(_mm_add_epi8(lh, lh), K.one8);                                                     \
+    return _mm256_cvtepu8_epi16(lh);                                                                     \
+}                                                                                                        \
+NC_IQ_TARGET(ATTR_STR) NC_IQ_FI __m256i tab4_64g(const uint16_t * xi) {                                  \
+    const __m128i i16 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(xi));                          \
+    const __m128i i32 = _mm_cvtepu16_epi32(i16);                                                         \
+    return _mm256_i32gather_epi64(reinterpret_cast<const long long *>(iq2s_grid), i32, 8);              \
+}                                                                                                        \
+template <int NT, bool CheckNz, bool UseGather>                                                          \
 NC_IQ_TARGET(ATTR_STR)                                                                                   \
 void rows_iq2s(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys,        \
                int r0, int r1) {                                                                         \
-    static constexpr int kPos[8] = {0, 1, 4, 5, 2, 3, 6, 7};                                             \
     const IqTabs & T = iq_tabs();                                                                        \
     const K2s K;                                                                                         \
+    if constexpr (NT == 1) {                                                                             \
+        const IqQ8K * y0 = y[0];                                                                         \
+        float * out0 = ys[0];                                                                            \
+        alignas(32) uint16_t ix0[32], ix1[32];                                                           \
+        int r = r0;                                                                                      \
+        for (; r + 1 < r1; r += 2) {                                                                     \
+            const uint8_t * rp0 = w + (size_t) r * rb;                                                   \
+            const uint8_t * rp1 = rp0 + rb;                                                              \
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();                               \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if (y0[sb].nz == 0) { continue; } }                             \
+                const uint8_t * b0 = rp0 + (size_t) sb * 82u;                                            \
+                const uint8_t * b1 = rp1 + (size_t) sb * 82u;                                            \
+                _mm_prefetch(reinterpret_cast<const char *>(b0 + 328), _MM_HINT_T0);                     \
+                _mm_prefetch(reinterpret_cast<const char *>(b1 + 328), _MM_HINT_T0);                     \
+                const __m256i Z0 = prep2s_perm(K, b0, ix0);                                              \
+                const __m256i Z1 = prep2s_perm(K, b1, ix1);                                              \
+                __m256i s0 = _mm256_setzero_si256();                                                     \
+                __m256i s1 = _mm256_setzero_si256();                                                     \
+                for (int c = 0; c < 8; ++c) {                                                            \
+                    const int off = 4 * c;                                                               \
+                    const __m256i g0  = UseGather ? tab4_64g(ix0 + off)                                  \
+                                                  : tab4_64(iq2s_grid, ix0[off], ix0[off + 1], ix0[off + 2], ix0[off + 3]); \
+                    const __m256i sg0 = sgn32_k7f(b0 + 34 + 4 * c, K.smask, K.bitsel, K.k7f);            \
+                    const __m256i cv0 = _mm256_shuffle_epi8(Z0, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c]))); \
+                    const __m256i g1  = UseGather ? tab4_64g(ix1 + off)                                  \
+                                                  : tab4_64(iq2s_grid, ix1[off], ix1[off + 1], ix1[off + 2], ix1[off + 3]); \
+                    const __m256i sg1 = sgn32_k7f(b1 + 34 + 4 * c, K.smask, K.bitsel, K.k7f);            \
+                    const __m256i cv1 = _mm256_shuffle_epi8(Z1, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c]))); \
+                    const __m256i x = _mm256_load_si256(reinterpret_cast<const __m256i *>(y0[sb].qs + 32 * c)); \
+                    s0 = dacc(s0, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x, sg0)), cv0);              \
+                    s1 = dacc(s1, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x, sg1)), cv1);              \
+                }                                                                                        \
+                const float dy = y0[sb].d;                                                               \
+                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(f16_hw(le16(b0)) * dy),                            \
+                                       _mm256_cvtepi32_ps(s0), acc0);                                    \
+                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(f16_hw(le16(b1)) * dy),                            \
+                                       _mm256_cvtepi32_ps(s1), acc1);                                    \
+            }                                                                                            \
+            out0[r - r0]     = 0.125f * hsum256(acc0);                                                   \
+            out0[r - r0 + 1] = 0.125f * hsum256(acc1);                                                   \
+        }                                                                                                \
+        for (; r < r1; ++r) {                                                                            \
+            const uint8_t * rp = w + (size_t) r * rb;                                                    \
+            __m256 accf = _mm256_setzero_ps();                                                           \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if (y0[sb].nz == 0) { continue; } }                             \
+                const uint8_t * blk = rp + (size_t) sb * 82u;                                            \
+                _mm_prefetch(reinterpret_cast<const char *>(blk + 328), _MM_HINT_T0);                    \
+                const __m256i Z = prep2s_perm(K, blk, ix0);                                              \
+                __m256i sumi0 = _mm256_setzero_si256(), sumi1 = _mm256_setzero_si256();                  \
+                for (int c = 0; c < 8; ++c) {                                                            \
+                    const uint16_t * xi = ix0 + 4 * c;                                                   \
+                    const __m256i g  = UseGather ? tab4_64g(xi)                                          \
+                                                  : tab4_64(iq2s_grid, xi[0], xi[1], xi[2], xi[3]);     \
+                    const __m256i sg = sgn32_k7f(blk + 34 + 4 * c, K.smask, K.bitsel, K.k7f);            \
+                    const __m256i cv = _mm256_shuffle_epi8(Z, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c]))); \
+                    const __m256i x = _mm256_load_si256(reinterpret_cast<const __m256i *>(y0[sb].qs + 32 * c)); \
+                    if ((c & 1) == 0) { sumi0 = dacc(sumi0, _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sg)), cv); } \
+                    else              { sumi1 = dacc(sumi1, _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sg)), cv); } \
+                }                                                                                        \
+                const float dx = f16_hw(le16(blk));                                                      \
+                accf = _mm256_fmadd_ps(_mm256_set1_ps(dx * y0[sb].d),                                    \
+                                       _mm256_cvtepi32_ps(_mm256_add_epi32(sumi0, sumi1)), accf);        \
+            }                                                                                            \
+            out0[r - r0] = 0.125f * hsum256(accf);                                                       \
+        }                                                                                                \
+        return;                                                                                          \
+    }                                                                                                    \
     alignas(32) uint16_t ix[32];                                                                         \
     for (int r = r0; r < r1; ++r) {                                                                      \
         const uint8_t * rp = w + (size_t) r * rb;                                                        \
@@ -1217,21 +1305,21 @@ void rows_iq2s(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, fl
             }                                                                                            \
             const uint8_t * blk = rp + (size_t) sb * 82u;                                                \
             _mm_prefetch(reinterpret_cast<const char *>(blk + 328), _MM_HINT_T0);                        \
-            const __m256i Z = prep2s(K, blk, ix);                                                        \
-            __m256i sumi[2 * NT]; for (int t = 0; t < 2 * NT; ++t) { sumi[t] = _mm256_setzero_si256(); } \
+            const __m256i Z = prep2s_perm(K, blk, ix);                                                   \
+            __m256i sumi[NT]; for (int t = 0; t < NT; ++t) { sumi[t] = _mm256_setzero_si256(); }         \
             for (int c = 0; c < 8; ++c) {                                                                \
-                const uint16_t * xi = ix + 4 * kPos[c];                                                  \
-                const __m256i g  = tab4_64(iq2s_grid, xi[0], xi[1], xi[2], xi[3]);                       \
+                const uint16_t * xi = ix + 4 * c;                                                         \
+                const __m256i g  = tab4_64(iq2s_grid, xi[0], xi[1], xi[2], xi[3]);                   \
                 const __m256i sg = sgn32_k7f(blk + 34 + 4 * c, K.smask, K.bitsel, K.k7f);                \
                 const __m256i cv = _mm256_shuffle_epi8(Z, _mm256_load_si256(reinterpret_cast<const __m256i *>(T.wctl2s[c]))); \
                 for (int t = 0; t < NT; ++t) {                                                           \
                     const __m256i x = _mm256_load_si256(reinterpret_cast<const __m256i *>(y[t][sb].qs + 32 * c)); \
-                    sumi[2 * t + (c & 1)] = dacc(sumi[2 * t + (c & 1)], _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sg)), cv); \
+                    sumi[t] = dacc(sumi[t], _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sg)), cv);      \
                 }                                                                                        \
             }                                                                                            \
             const float dx = f16_hw(le16(blk));                                                          \
             for (int t = 0; t < NT; ++t) {                                                               \
-                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][sb].d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]); \
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][sb].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]); \
             }                                                                                            \
         }                                                                                                \
         for (int t = 0; t < NT; ++t) { ys[t][r - r0] = 0.125f * hsum256(accf[t]); }                      \
@@ -1419,15 +1507,15 @@ void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, in
             break;                                                                                       \
         case T_IQ2_S:                                                                                    \
             go([&]{ switch (c) {                                                                         \
-                case 1: rows_iq2s<1, true >(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 2: rows_iq2s<2, true >(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 3: rows_iq2s<3, true >(w, rb, nb, yp, ys, r0, r1); break;                           \
-                default:rows_iq2s<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },                      \
+                case 1: rows_iq2s<1, true, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                           \
+                case 2: rows_iq2s<2, true, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                           \
+                case 3: rows_iq2s<3, true, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                           \
+                default:rows_iq2s<4, true, UseGather>(w, rb, nb, yp, ys, r0, r1); break; } },                      \
                [&]{ switch (c) {                                                                         \
-                case 1: rows_iq2s<1, false>(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 2: rows_iq2s<2, false>(w, rb, nb, yp, ys, r0, r1); break;                           \
-                case 3: rows_iq2s<3, false>(w, rb, nb, yp, ys, r0, r1); break;                           \
-                default:rows_iq2s<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });                     \
+                case 1: rows_iq2s<1, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                           \
+                case 2: rows_iq2s<2, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                           \
+                case 3: rows_iq2s<3, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break;                           \
+                default:rows_iq2s<4, false, UseGather>(w, rb, nb, yp, ys, r0, r1); break; } });                     \
             break;                                                                                       \
         case T_IQ2_XS:                                                                                   \
             go([&]{ switch (c) {                                                                         \
@@ -2646,6 +2734,62 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         const int GB = (fx_h + RB - 1) / RB;
         const int64_t J0 = (int64_t) n_uniq * (int64_t) GB;
 
+        // Small batch, few unique experts: split each 256-row up band across several jobs so all
+        // pool threads stay busy, and let the last finishing slice apply relu2 + q8_K quantization
+        // to the full band (bit-identical row order).
+        int up_split = 1;
+        if (nh == 1 && T <= 8 && dn_q8k && RB == 256 && (fx_h % RB) == 0 && J0 <= 256) {
+            if (J0 < (int64_t) nt_p * 2)      { up_split = 4; }
+            else if (J0 < (int64_t) nt_p * 4) { up_split = 2; }
+        }
+        if (up_split > 1) {
+            const size_t up_need = (size_t) n_pairs * (size_t) Fx;
+            if (scratch.up_tmp.size() < up_need) { scratch.up_tmp.resize(up_need); }
+            float * const up_tmp = scratch.up_tmp.data();
+            const int slice_rows = RB / up_split;
+            const int64_t n_jobs = J0 * (int64_t) up_split;
+            alignas(64) std::atomic<int32_t> band_done[256];
+            for (int64_t i = 0; i < J0; ++i) { band_done[i].store(0, std::memory_order_relaxed); }
+            const int cstep = c_step > 0 ? c_step : 1;
+            pools[0]->parallel_for(n_jobs, [&](int64_t j0, int64_t j1) {
+                for (int64_t j = j0; j < j1; ++j) {
+                    const int band_id = (int) (j / up_split);
+                    const int slice   = (int) (j % up_split);
+                    const int u  = ord[band_id / GB];
+                    const int b  = band_id % GB;
+                    const int p0 = exp_off[u];
+                    const int p1 = exp_off[u + 1];
+                    const uint8_t * W = up_ptrs[0][u];
+                    if (p0 >= p1 || !W) { continue; }
+                    const int r0 = b * RB + slice * slice_rows;
+                    const int r1 = r0 + slice_rows;
+                    for (int c0 = p0; c0 < p1; c0 += cstep) {
+                        const int c = std::min(cstep, p1 - c0);
+                        const uint8_t * ap[8];
+                        float * yp[8];
+                        for (int i = 0; i < c; ++i) {
+                            ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
+                            yp[i] = up_tmp + (size_t) (c0 + i) * (size_t) Fx + (size_t) r0;
+                        }
+                        up_rows(up_type, W, up_rb, L, r0, r1, ap, c, yp, false);
+                    }
+                    std::atomic_thread_fence(std::memory_order_release);
+                    const int32_t prev = band_done[band_id].fetch_add(1, std::memory_order_acq_rel);
+                    if (prev + 1 != up_split) { continue; }
+                    // All slices of this 256-row band are visible: finish relu2 + quantization.
+                    for (int c0 = p0; c0 < p1; c0 += cstep) {
+                        const int c = std::min(cstep, p1 - c0);
+                        for (int i = 0; i < c; ++i) {
+                            float * const buf = up_tmp + (size_t) (c0 + i) * (size_t) Fx + (size_t) b * RB;
+                            ops.act_relu2(buf, RB);
+                            uint8_t * hdst = hq + (size_t) (c0 + i) * h_ab;
+                            if (dn_q8k) { ops.quant_q8k(buf, b, b + 1, hdst); }
+                            else        { ops.quant_q80(buf, (b * RB) >> 5, ((b + 1) * RB) >> 5, hdst, Fx); }
+                        }
+                    }
+                }
+            }, /*min_chunk=*/0);
+        } else {
         std::function<void(int64_t, int64_t)> up_fns[kMaxNumaPools];
         for (int X = 0; X < nh; ++X) {
             up_fns[X] = [&, X](int64_t j0, int64_t j1) {
@@ -2681,9 +2825,12 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             };
         }
         run_pools_iq(pools, nh, J0, up_fns, /*min_chunk=*/0);
+        }
 
-        const int RD = (n_uniq <= 4) ? iq_lane_wave_rows(l_h, n_uniq, nt_p, 16, 64)
-                                     : ((n_uniq <= 32) ? 32 : 64);
+        const int RD = (n_uniq <= 4 && (l_h % 8) == 0) ? 8
+                     : ((n_uniq <= 32 && (l_h % 16) == 0) ? 16
+                     : ((n_uniq <= 4) ? iq_lane_wave_rows(l_h, n_uniq, nt_p, 16, 64)
+                                      : ((n_uniq <= 32) ? 32 : 64)));
         const int DB = (l_h + RD - 1) / RD;
         const int64_t J2 = (int64_t) n_uniq * (int64_t) DB;
         const bool do_act_copy = (nh > 1) && (h_ab <= 6144u) && (n_uniq <= 32);

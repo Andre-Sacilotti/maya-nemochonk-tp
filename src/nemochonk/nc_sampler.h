@@ -193,6 +193,8 @@ class sampler {
 
     bool                    greedy() const { return greedy_; }
     bool                    plain_greedy() const { return greedy_ && !adjust_; }
+    // Greedy with a non-empty logit_bias and no penalties (the row is exactly logits + sparse bias).
+    bool                    greedy_bias_only() const { return greedy_ && adjust_ && !pen_on_; }
     int32_t                 n_vocab() const { return n_vocab_; }
     const sampling_params & params() const { return p_; }
     uint64_t                draws() const { return draws_; }  // generator outputs used since reset()
