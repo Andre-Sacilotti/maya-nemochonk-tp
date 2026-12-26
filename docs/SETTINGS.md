@@ -3424,6 +3424,8 @@ version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, a
 - `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
 - `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
 - `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).
+- `MAYA_NC_SLOT_DISK` (default unset, Linux): directory for the parked conversations that do not fit in `MAYA_NC_SLOT_MIB`: the least recently used goes there instead of being given up, and is read back when its next turn comes. The files are unlinked at once, so nothing is left behind when the engine ends (and nothing survives it).
+- `MAYA_NC_SLOT_DISK_MIB` (default `16384`): what they may hold there together.
 - `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup.
 - `MAYA_NC_SLOT_FILE_MIB` (default `16384`): maximum size in MiB of the `.ncslots` file.
 

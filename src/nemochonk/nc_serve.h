@@ -117,6 +117,8 @@ struct serve_options {
     int                  keep_max       = 0;     // conversations set aside besides the live one (0: none; PAUSE
                                                  // keep's still is, with backend::state_io)
     uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
+    std::string          keep_disk;              // the directory those past keep_bytes go to ("": they are given up)
+    uint64_t             keep_disk_bytes = UINT64_MAX;  // what they may hold together there
     int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)

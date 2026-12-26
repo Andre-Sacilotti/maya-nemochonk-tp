@@ -18,6 +18,12 @@
 //   rp_read). A live conversation that a prompt would cut by keep_min tokens or more is set aside too (a copy). At
 //   most keep_max are set aside, holding at most keep_bytes, the least recently used given up first. PAUSE keep pins
 //   the live conversation: set aside, it is given up last, until a prompt takes it back.
+//   ON DISK (disk_dir, Linux). What does not fit in keep_bytes is written to a file instead of given up, the least
+//   recently used first, holding at most disk_bytes together; it still counts in keep_max. Its history and its points'
+//   positions stay in RAM, so a prompt is matched without a read. Each file is unlinked as soon as it is open: it is
+//   gone when the conversation is taken back or the engine ends, however it ends. Pages are dropped from the page
+//   cache as they are written and read, since a hybrid model's cold experts live there. A failed write turns the tier
+//   off for this run (the conversations are then given up, as without it).
 //   THE FILE. save() writes the live and the kept conversations (the most recently used first, within file_bytes) to
 //   `file` under a temporary name, then renames it; load() reads them back as kept ones. Its layout (STATE.md section
 //   4): a header with the identity `key` (engine version, model file, K/V type, MTP), then one record per
@@ -45,6 +51,8 @@ struct convo_options {
     int32_t  turn_id       = -1;          // the turn token (<|im_start|>); -1: none
     int      keep_max      = 0;           // conversations set aside besides the live one (0: none, PAUSE keep's one)
     uint64_t keep_bytes    = UINT64_MAX;  // what they may hold together in RAM
+    std::string disk_dir;                 // where those past keep_bytes go ("": they are given up)
+    uint64_t disk_bytes    = UINT64_MAX;  // what they may hold together there
     int64_t  keep_min      = 1024;        // the shortest conversation set aside (inputs)
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
@@ -127,7 +135,8 @@ class convo {
 
     // For the tests and the log.
     size_t                kept() const;
-    uint64_t              kept_bytes() const;
+    uint64_t              kept_bytes() const;       // in RAM
+    uint64_t              kept_disk_bytes() const;  // on disk
     std::vector<int64_t>  point_positions() const;  // the live conversation's, ascending
     uint64_t              point_bytes() const;
 

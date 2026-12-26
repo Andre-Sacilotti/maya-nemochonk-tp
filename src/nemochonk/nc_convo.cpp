@@ -14,6 +14,12 @@
 #include <system_error>
 #include <utility>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace nc {
 
 namespace {
@@ -103,6 +109,73 @@ struct reader {
     }
 };
 
+// One kept conversation's bytes on disk: a file unlinked as soon as it is open, written once and read once. Throws
+// nc::error; the space goes back when it is destroyed.
+class spill_file {
+  public:
+    spill_file(const spill_file &)             = delete;
+    spill_file & operator=(const spill_file &) = delete;
+#if defined(__linux__)
+    static constexpr bool supported = true;
+    explicit spill_file(const std::string & dir) {
+        std::string name = dir + "/ncslot-XXXXXX";
+        fd_              = ::mkostemp(&name[0], O_CLOEXEC);
+        if (fd_ < 0) {
+            throw error("no file in " + dir + ": " + std::strerror(errno));
+        }
+        (void) ::unlink(name.c_str());
+    }
+    ~spill_file() { (void) ::close(fd_); }
+
+    void write(const std::vector<uint8_t> & b) {
+        for (size_t at = 0; at < b.size();) {
+            const size_t n = std::min(STEP, b.size() - at);
+            for (size_t k = 0; k < n;) {
+                const ssize_t w = ::pwrite(fd_, b.data() + at + k, n - k, (off_t) (len_ + k));
+                if (w < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (w <= 0) {
+                    throw error(std::string("write: ") + (w < 0 ? std::strerror(errno) : "nothing written"));
+                }
+                k += (size_t) w;
+            }
+            if (::fdatasync(fd_) != 0) {  // (only clean pages can be dropped)
+                throw error(std::string("sync: ") + std::strerror(errno));
+            }
+            (void) ::posix_fadvise(fd_, (off_t) len_, (off_t) n, POSIX_FADV_DONTNEED);
+            len_ += n;
+            at += n;
+        }
+    }
+    void read(uint64_t from, std::vector<uint8_t> & b) const {
+        for (size_t at = 0; at < b.size();) {
+            const size_t  n = std::min(STEP, b.size() - at);
+            const ssize_t r = ::pread(fd_, b.data() + at, n, (off_t) (from + at));
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r <= 0) {
+                throw error(std::string("read: ") + (r < 0 ? std::strerror(errno) : "cut short"));
+            }
+            at += (size_t) r;
+        }
+        (void) ::posix_fadvise(fd_, (off_t) from, (off_t) b.size(), POSIX_FADV_DONTNEED);
+    }
+#else
+    static constexpr bool supported = false;
+    explicit spill_file(const std::string &) { throw error("not supported on this system"); }
+    void write(const std::vector<uint8_t> &) {}
+    void read(uint64_t, std::vector<uint8_t> &) const {}
+#endif
+    uint64_t size() const { return len_; }
+
+  private:
+    static constexpr size_t STEP = (size_t) 16 << 20;
+    int                     fd_  = -1;
+    uint64_t                len_ = 0;
+};
+
 }  // namespace
 
 uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
@@ -146,13 +219,49 @@ struct convo::impl {
         std::vector<kept_point>   pts;
         uint64_t                  used   = 0;
         bool                      pinned = false;
+        // on disk: the state, then each point's bytes, in order; `state` and the points' `bytes` are then empty
+        std::unique_ptr<spill_file> disk;
+        std::vector<uint64_t>       disk_len;
 
-        uint64_t bytes() const {
+        uint64_t bytes() const {  // in RAM
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
             for (const kept_point & k : pts) {
                 b += k.bytes.size();
             }
             return b;
+        }
+        uint64_t disk_bytes() const { return disk ? disk->size() : 0; }
+
+        void to_disk(const std::string & dir) {
+            auto                  f = std::make_unique<spill_file>(dir);
+            std::vector<uint64_t> l{(uint64_t) state.size()};
+            f->write(state);
+            for (const kept_point & k : pts) {
+                l.push_back((uint64_t) k.bytes.size());
+                f->write(k.bytes);
+            }
+            disk     = std::move(f);  // (all of it is written: the RAM can go)
+            disk_len = std::move(l);
+            std::vector<uint8_t>().swap(state);
+            for (kept_point & k : pts) {
+                std::vector<uint8_t>().swap(k.bytes);
+            }
+        }
+        void from_disk() {
+            if (!disk) {
+                return;
+            }
+            uint64_t at = 0;
+            state.resize((size_t) disk_len[0]);
+            disk->read(at, state);
+            at += disk_len[0];
+            for (size_t i = 0; i < pts.size(); ++i) {
+                pts[i].bytes.resize((size_t) disk_len[i + 1]);
+                disk->read(at, pts[i].bytes);
+                at += disk_len[i + 1];
+            }
+            disk.reset();
+            disk_len.clear();
         }
     };
 
@@ -175,7 +284,9 @@ struct convo::impl {
     std::vector<int64_t> plan_prot;   // its len - 1 and last-turn points
 
     std::vector<kept_conv> kept;
-    uint64_t               kept_b = 0;
+    uint64_t               kept_b = 0;  // in RAM
+    uint64_t               disk_b = 0;  // on disk
+    bool                   disk_on = false;
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
@@ -183,6 +294,11 @@ struct convo::impl {
     impl(backend & b, const convo_options & opt, log_fn l) : be(b), o(opt), log(std::move(l)) {
         io       = be.state_io();
         fallback = std::max<uint64_t>(1, be.memory().state_per_seq);
+        disk_on  = spill_file::supported && io && !o.disk_dir.empty() && o.disk_bytes > 0;
+        if (disk_on) {
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::u8path(o.disk_dir), ec);
+        }
     }
 
     void say(const std::string & s) {
@@ -368,8 +484,70 @@ struct convo::impl {
 
     // --- conversations set aside -------------------------------------------------------------------------------
     void kept_erase(size_t i) {
-        kept_b -= std::min(kept_b, kept[i].bytes());
+        (void) kept_take(i);
+    }
+
+    kept_conv kept_take(size_t i) {
+        kept_conv c = std::move(kept[i]);
+        kept_b -= std::min(kept_b, c.bytes());
+        disk_b -= std::min(disk_b, c.disk_bytes());
         kept.erase(kept.begin() + (ptrdiff_t) i);
+        return c;
+    }
+
+    // The least recently used kept conversation `ok` allows, the pinned ones and then `newest` last (SIZE_MAX: none).
+    template <class F> size_t kept_lru(size_t newest, F ok) const {
+        size_t lru = SIZE_MAX;
+        for (int pass = 0; pass < 3 && lru == SIZE_MAX; ++pass) {
+            for (size_t i = 0; i < kept.size(); ++i) {
+                if (!ok(kept[i]) || (pass < 2 && i == newest) || (pass < 1 && kept[i].pinned)) {
+                    continue;
+                }
+                if (lru == SIZE_MAX || kept[i].used < kept[lru].used) {
+                    lru = i;
+                }
+            }
+        }
+        return lru;
+    }
+
+    // Over keep_bytes: the least recently used in RAM go to disk, room made there first by giving up the least
+    // recently used on it. Returns where `newest` is now.
+    size_t spill(size_t newest) {
+        while (disk_on && kept_b > o.keep_bytes) {
+            size_t i = kept_lru(newest, [](const kept_conv & c) { return !c.disk; });
+            if (i == SIZE_MAX) {
+                break;
+            }
+            const uint64_t need = kept[i].bytes();
+            if (need > o.disk_bytes) {
+                break;  // (kept_limit gives it up, or keeps it alone in RAM)
+            }
+            while (disk_b > o.disk_bytes - need) {
+                const size_t d = kept_lru(newest, [](const kept_conv & c) { return (bool) c.disk; });
+                if (d == SIZE_MAX) {
+                    break;
+                }
+                say(fmt("maya-nemochonk: slots: gave up a conversation of %zu tokens on disk (%.1f MiB; no room left "
+                        "there)", kept[d].hist.size(), mib(kept[d].disk_bytes())));
+                kept_erase(d);
+                i -= d < i ? 1 : 0;
+                newest -= newest != SIZE_MAX && d < newest ? 1 : 0;
+            }
+            kept_conv & c = kept[i];
+            try {
+                c.to_disk(o.disk_dir);
+            } catch (const std::exception & e) {
+                disk_on = false;
+                say(std::string("maya-nemochonk: slots: the disk tier is off from here on: ") + e.what());
+                break;
+            }
+            kept_b -= std::min(kept_b, need - c.bytes());
+            disk_b += c.disk_bytes();
+            say(fmt("maya-nemochonk: slots: moved a conversation of %zu tokens to disk (%.1f MiB; %.1f MiB in RAM, "
+                    "%.1f MiB on disk)", c.hist.size(), mib(c.disk_bytes()), mib(kept_b), mib(disk_b)));
+        }
+        return newest;
     }
 
     // the limits: keep_max unpinned ones (and one pinned beyond), keep_bytes (one is kept even when it alone is
@@ -377,6 +555,7 @@ struct convo::impl {
     // (extra: more allowed, as when the file is read: save() writes the live conversation and a pinned one too)
     void kept_limit(size_t newest, size_t extra = 0) {
         const size_t cap = (size_t) std::max(0, o.keep_max) + extra;
+        bool         spilled = false;
         for (;;) {
             size_t unpinned = 0;
             for (const kept_conv & c : kept) {
@@ -384,13 +563,18 @@ struct convo::impl {
             }
             const bool too_many = unpinned > cap || kept.size() > cap + 1;
             const bool too_big  = kept_b > o.keep_bytes && kept.size() > 1;
+            if (!too_many && !spilled) {  // (after the count: what is given up is not written first)
+                spilled = true;
+                newest  = spill(newest);
+                continue;
+            }
             if (!too_many && !too_big) {
                 return;
             }
             size_t lru = SIZE_MAX;
             for (int pass = 0; pass < 2 && lru == SIZE_MAX; ++pass) {
                 for (size_t i = 0; i < kept.size(); ++i) {
-                    if (i == newest || (pass == 0 && kept[i].pinned)) {
+                    if (i == newest || (pass == 0 && kept[i].pinned) || (!too_many && kept[i].disk)) {
                         continue;
                     }
                     if (lru == SIZE_MAX || kept[i].used < kept[lru].used) {
@@ -458,7 +642,9 @@ struct convo::impl {
     // sequence is then empty.
     void take_back(kept_conv c) {
         free_all_points();
+        const bool was_on_disk = (bool) c.disk;
         try {
+            c.from_disk();
             be.seq_read(get_seq(), c.state.data(), c.state.size());
             if (be.seq_len(seq) != (int64_t) c.hist.size()) {
                 throw error(fmt("it holds %lld inputs, its history %zu", (long long) be.seq_len(seq), c.hist.size()));
@@ -484,8 +670,8 @@ struct convo::impl {
             throw;
         }
         pinned = false;
-        say(fmt("maya-nemochonk: slots: took back a conversation of %zu tokens (%zu restore points)", live.size(),
-                pts.size()));
+        say(fmt("maya-nemochonk: slots: took back a conversation of %zu tokens (%zu restore points%s)", live.size(),
+                pts.size(), was_on_disk ? ", from disk" : ""));
     }
 
     // --- the prompt path ---------------------------------------------------------------------------------------
@@ -520,9 +706,7 @@ struct convo::impl {
         }
         const bool keep_on = io && (o.keep_max > 0 || pinned);
         if (best != SIZE_MAX) {
-            kept_conv c = std::move(kept[best]);
-            kept_b -= std::min(kept_b, c.bytes());
-            kept.erase(kept.begin() + (ptrdiff_t) best);
+            kept_conv c = kept_take(best);
             if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
                 set_aside(true);
             } else {
@@ -796,7 +980,7 @@ struct convo::impl {
             add(c);
         }
         for (size_t i : order) {
-            if (kept[i].pics.empty()) {
+            if (kept[i].pics.empty() && !kept[i].disk) {  // (one on disk ends with the engine)
                 add(kept[i]);
             }
         }
@@ -1061,6 +1245,10 @@ size_t convo::kept() const {
 
 uint64_t convo::kept_bytes() const {
     return p_->kept_b;
+}
+
+uint64_t convo::kept_disk_bytes() const {
+    return p_->disk_b;
 }
 
 std::vector<int64_t> convo::point_positions() const {
