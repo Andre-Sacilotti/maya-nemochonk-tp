@@ -315,10 +315,13 @@ struct thread_pool::impl {
         const int64_t nn = n;
         const auto * f   = fn;
         for (;;) {
-            const uint64_t t = ticket.fetch_add(1u, std::memory_order_acq_rel);
+            // The generation is checked BEFORE a chunk is claimed: a worker still late from the previous batch must not
+            // take a ticket of the new one (an unconditional fetch_add here drops that chunk, and wait() never returns).
+            uint64_t t = ticket.load(std::memory_order_acquire);
             if ((t >> 32) != g) { break; }
             const int64_t c = (int64_t) (t & 0xffffffffu);
             if (c >= nc) { break; }
+            if (!ticket.compare_exchange_weak(t, t + 1u, std::memory_order_acq_rel)) { continue; }
             const int64_t b = c * ch;
             const int64_t e = std::min(nn, b + ch);
             try {
